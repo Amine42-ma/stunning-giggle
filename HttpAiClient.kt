@@ -22,6 +22,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.Buffer
 import okio.BufferedSource
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -105,8 +106,9 @@ class HttpAiClient : AiClient {
         }
         val body = bodyJson.toString().toRequestBody(JSON_MEDIA)
         try {
+            val endpoint = normalizeEndpoint(settings.endpoint.trim(), settings.format)
             val builder = Request.Builder()
-                .url(settings.endpoint.trim())
+                .url(endpoint)
                 .post(body)
                 .header("Accept", "text/event-stream")
             when (settings.format) {
@@ -116,7 +118,10 @@ class HttpAiClient : AiClient {
                 ApiFormat.OPENAI -> builder
                     .header("Authorization", "Bearer ${settings.apiKey.trim()}")
             }
-            return builder.build()
+            val built = builder.build()
+            // إن كنا قد "تعلّمنا" سابقاً الشكل الصحيح لهذا الرابط بالذات (نفس الإعداد)، نطبّقه مباشرة
+            // بدل المرور بسلسلة المحاولات من جديد.
+            return applyLearnedVariant(built, settings.format) ?: built
         } catch (e: IllegalArgumentException) {
             throw ApiException(
                 ErrorKind.BAD_REQUEST,
@@ -128,7 +133,7 @@ class HttpAiClient : AiClient {
     // ───────────────────────── التنفيذ والقراءة ─────────────────────────
 
     private fun executeAndRead(call: Call, settings: ApiSettings, onDelta: (String) -> Unit): AiResponse =
-        call.execute().use { response ->
+        executeWithRecovery(call, settings).use { response ->
             if (!response.isSuccessful) {
                 throw mapHttpError(response.code, response.body?.string().orEmpty())
             }
@@ -224,6 +229,98 @@ class HttpAiClient : AiClient {
         if (stray.length < 400) stray.append(line.take(400))
     }
 
+    // ───────────────────────── التوافق مع مزوّدات غير معروفة ─────────────────────────
+    //
+    // لا نفترض أن المستخدم كتب الرابط بالشكل الدقيق الذي يتوقعه مزوّده (OpenAI-compatible خصوصاً
+    // فيه اختلافات كثيرة: وجود/غياب "/v1/"، أو اسم حقل الحد الأقصى للتوكنز). بدل رفض الإعداد فوراً
+    // بسبب هذا الاختلاف الشكلي رغم أن الرابط والمفتاح والنموذج صحيحون:
+    //  1) نطبّع الرابط تلقائياً حسب الصيغة المختارة قبل الإرسال.
+    //  2) إن فشلت المحاولة الأولى بكود يوحي بخلل في شكل الطلب (400/404/405/415/422)، نجرّب أشكالاً
+    //     بديلة للرابط والجسم، ونتذكر أيها نجح لنستعمله مباشرة في الطلبات التالية لنفس الرابط.
+
+    private fun normalizeEndpoint(raw: String, format: ApiFormat): String {
+        val trimmed = raw.replace(Regex("/+$"), "")
+        if (trimmed.contains("?")) return raw // رابط فيه معاملات (مثل مفتاح في الـ query)؛ لا نلمسه
+        val bareHost = Regex("^https?://[^/]+$")
+        return when (format) {
+            ApiFormat.ANTHROPIC -> when {
+                trimmed.contains("/messages") -> trimmed
+                bareHost.matches(trimmed) -> "$trimmed/v1/messages"
+                trimmed.endsWith("/v1") -> "$trimmed/messages"
+                else -> "$trimmed/v1/messages"
+            }
+            ApiFormat.OPENAI -> when {
+                trimmed.contains("/completions") -> trimmed
+                bareHost.matches(trimmed) -> "$trimmed/v1/chat/completions"
+                else -> "$trimmed/chat/completions"
+            }
+        }
+    }
+
+    /** يبدّل وجود "/v1/" في المسار (إضافة أو حذف)، أو null إن لم يكن هناك شكل معروف لتبديله. */
+    private fun toggleV1(url: String): String? = when {
+        url.contains("/v1/") -> url.replace("/v1/", "/")
+        url.contains("/chat/completions") -> url.replace("/chat/completions", "/v1/chat/completions")
+        url.contains("/messages") -> url.replace("/messages", "/v1/messages")
+        else -> null
+    }
+
+    private fun bodyText(req: Request): String {
+        val buffer = Buffer()
+        req.body?.writeTo(buffer)
+        return buffer.readUtf8()
+    }
+
+    /**
+     * يبني نسخة بديلة من الطلب الأصلي حسب رقم المحاولة:
+     *  1: (OpenAI فقط) "max_tokens" → "max_completion_tokens" في الجسم.
+     *  2: (OpenAI فقط) حذف "max_tokens" من الجسم نهائياً.
+     *  3: تبديل وجود "/v1/" في الرابط، مع إبقاء الجسم الأصلي كما هو.
+     * يرجع null إن لم تكن هذه المحاولة قابلة للتطبيق (مثلاً 1 و2 لا يصلحان لصيغة Anthropic).
+     */
+    private fun deriveRequest(orig: Request, attempt: Int, format: ApiFormat): Request? {
+        val originalBody = bodyText(orig)
+        val (url, newBody) = when {
+            attempt == 3 -> (toggleV1(orig.url.toString()) ?: return null) to originalBody
+            format == ApiFormat.OPENAI && attempt == 1 ->
+                orig.url.toString() to originalBody.replace("\"max_tokens\"", "\"max_completion_tokens\"")
+            format == ApiFormat.OPENAI && attempt == 2 ->
+                orig.url.toString() to originalBody.replace(Regex("\"max_tokens\":\\d+,?"), "")
+            else -> return null
+        }
+        val contentType = orig.body?.contentType()
+        return orig.newBuilder()
+            .url(url)
+            .post(newBody.toRequestBody(contentType))
+            .build()
+    }
+
+    /** إن كان قد سبق أن تعلّمنا تحويلاً ناجحاً لنفس هذا الرابط بالضبط، نطبّقه فوراً. */
+    private fun applyLearnedVariant(built: Request, format: ApiFormat): Request? {
+        val attempt = learnedAttempt
+        if (attempt == 0 || built.url.toString() != learnedBaselineUrl) return null
+        return deriveRequest(built, attempt, format)
+    }
+
+    /** ينفّذ الطلب؛ إن فشل بكود يوحي بخلل في الشكل، يجرّب بدائل ويتذكر أيها نجح. */
+    private fun executeWithRecovery(call: Call, settings: ApiSettings): okhttp3.Response {
+        val first = call.execute()
+        if (first.isSuccessful || first.code !in RETRYABLE_CODES) return first
+        val origReq = call.request()
+        for (attempt in 1..3) {
+            val candidate = deriveRequest(origReq, attempt, settings.format) ?: continue
+            val response = http.newCall(candidate).execute()
+            if (response.isSuccessful) {
+                first.close()
+                learnedAttempt = attempt
+                learnedBaselineUrl = origReq.url.toString()
+                return response
+            }
+            response.close()
+        }
+        return first
+    }
+
     // ───────────────────────── الأخطاء ─────────────────────────
 
     private fun mapHttpError(code: Int, body: String): ApiException {
@@ -295,5 +392,10 @@ class HttpAiClient : AiClient {
         val QUOTA_WORDS = listOf(
             "credit balance", "insufficient", "quota", "billing", "payment", "exceeded your current"
         )
+        /** أكواد HTTP التي تُعتبر على الأرجح خللاً في شكل الرابط/الجسم لا في المفتاح أو الرصيد. */
+        val RETRYABLE_CODES = setOf(400, 404, 405, 415, 422)
+        // تُحفظ على مستوى الكلاس (وليس الكائن) لتبقى صالحة طوال عمر التطبيق لنفس الرابط.
+        @Volatile var learnedAttempt: Int = 0
+        @Volatile var learnedBaselineUrl: String? = null
     }
 }
